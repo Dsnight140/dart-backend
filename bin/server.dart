@@ -6,79 +6,131 @@ import 'package:shelf_router/shelf_router.dart';
 import 'package:postgres/postgres.dart';
 
 void main() async {
-  // 1. Подключение к PostgreSQL в Docker
   final endpoint = Endpoint(
     host: 'localhost',
     database: 'postgres',
     username: 'postgres',
     password: 'mysecretpassword',
+    port: 5432,
   );
-
   final conn = await Connection.open(
     endpoint,
     settings: ConnectionSettings(sslMode: SslMode.disable),
   );
 
-  print('База данных подключена успешно!');
-
-  // 2. МИГРАЦИЯ: Автоматическое создание таблицы
-  await conn.execute('''
-    CREATE TABLE IF NOT EXISTS tasks (
-      id SERIAL PRIMARY KEY,
-      title TEXT NOT NULL,
-      description TEXT,
-      is_completed BOOLEAN DEFAULT FALSE
-    )
-  ''');
+  // Миграции (создаем таблицы по очереди)
+  await conn.execute(
+    'CREATE TABLE IF NOT EXISTS categories (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT)',
+  );
+  await conn.execute(
+    'CREATE TABLE IF NOT EXISTS products (id SERIAL PRIMARY KEY, name TEXT NOT NULL, price DECIMAL NOT NULL CHECK (price >= 0), stock INTEGER DEFAULT 0, category_id INTEGER REFERENCES categories(id) ON DELETE CASCADE)',
+  );
 
   final router = Router();
 
-  // GET /tasks — Получить все задачи из БД
-  router.get('/tasks', (Request request) async {
-    final result = await conn.execute(
-      'SELECT id, title, is_completed FROM tasks ORDER BY id',
+  // 1. Создание категории
+  router.post('/categories', (Request request) async {
+    final data = jsonDecode(await request.readAsString());
+    await conn.execute(
+      Sql.named('INSERT INTO categories (name, description) VALUES (@n, @d)'),
+      parameters: {'n': data['name'], 'd': data['description']},
     );
-    final mappedTasks = result
-        .map((row) => {'id': row[0], 'title': row[1], 'isCompleted': row[2]})
-        .toList();
+    return Response.ok(jsonEncode({'message': 'Категория создана'}));
+  });
 
+  // 2. Получение всех категорий
+  router.get('/categories', (Request request) async {
+    final res = await conn.execute(
+      'SELECT id, name, description FROM categories',
+    );
     return Response.ok(
-      jsonEncode(mappedTasks),
-      headers: {'Content-Type': 'application/json'},
+      jsonEncode(
+        res
+            .map((r) => {'id': r[0], 'name': r[1], 'description': r[2]})
+            .toList(),
+      ),
     );
   });
 
-  // POST /tasks — Добавить задачу в БД
-  router.post('/tasks', (Request request) async {
-    final payload = await request.readAsString();
-    final data = jsonDecode(payload);
+  // 3. Добавление товара + ВАЛИДАЦИЯ
+  router.post('/products', (Request request) async {
+    final data = jsonDecode(await request.readAsString());
+
+    if (data['name'] == null || data['name'].toString().isEmpty) {
+      return Response.badRequest(
+        body: jsonEncode({'error': 'Название не может быть пустым'}),
+      );
+    }
+    if (data['price'] < 0) {
+      return Response.badRequest(
+        body: jsonEncode({'error': 'Цена не может быть отрицательной'}),
+      );
+    }
 
     await conn.execute(
       Sql.named(
-        'INSERT INTO tasks (title, description) VALUES (@title, @desc)',
+        'INSERT INTO products (name, price, stock, category_id) VALUES (@n, @p, @s, @c)',
       ),
-      parameters: {'title': data['title'], 'desc': data['description'] ?? ''},
+      parameters: {
+        'n': data['name'],
+        'p': data['price'],
+        's': data['stock'],
+        'c': data['category_id'],
+      },
     );
+    return Response.ok(jsonEncode({'message': 'Товар добавлен'}));
+  });
 
+  // 4. Список товаров + ФИЛЬТРАЦИЯ (Усложнение)
+  router.get('/products', (Request request) async {
+    final catId = request.url.queryParameters['category'];
+    final query = (catId != null)
+        ? Sql.named('SELECT * FROM products WHERE category_id = @id')
+        : Sql.named('SELECT * FROM products');
+
+    final res = await conn.execute(
+      query,
+      parameters: catId != null ? {'id': int.parse(catId)} : {},
+    );
     return Response.ok(
-      jsonEncode({
-        'status': 'success',
-        'message': 'Задача сохранена в Postgres',
-      }),
-      headers: {'Content-Type': 'application/json'},
+      jsonEncode(
+        res
+            .map(
+              (r) => {
+                'id': r[0],
+                'name': r[1],
+                'price': r[2],
+                'stock': r[3],
+                'category_id': r[4],
+              },
+            )
+            .toList(),
+      ),
     );
   });
 
-  // DELETE /tasks/<id> — Удалить из БД
-  router.delete('/tasks/<id>', (Request request, String id) async {
+  // 5. Обновление цены (PATCH)
+  router.patch('/products/<id>', (Request request, String id) async {
+    final data = jsonDecode(await request.readAsString());
     await conn.execute(
-      Sql.named('DELETE FROM tasks WHERE id = @id'),
+      Sql.named('UPDATE products SET price = @p WHERE id = @id'),
+      parameters: {'p': data['price'], 'id': int.parse(id)},
+    );
+    return Response.ok(jsonEncode({'message': 'Цена обновлена'}));
+  });
+
+  // 6. Удаление + 404
+  router.delete('/products/<id>', (Request request, String id) async {
+    final res = await conn.execute(
+      Sql.named('DELETE FROM products WHERE id = @id'),
       parameters: {'id': int.parse(id)},
     );
-    return Response.ok('Удалено из БД');
+    if (res.affectedRows == 0) {
+      return Response.notFound(jsonEncode({'error': 'Товар не найден'}));
+    }
+    return Response.ok(jsonEncode({'message': 'Удалено'}));
   });
 
-  // Запуск сервера (используем .call для чистоты логов)
-  final server = await serve(router.call, InternetAddress.anyIPv4, 8080);
-  print('Сервер запущен: http://localhost:8080');
+  await serve(router.call, InternetAddress.anyIPv4, 8080);
+  print('🚀 TechStore API готов к тестам в Postman!');
 }
